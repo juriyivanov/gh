@@ -55,6 +55,7 @@ async function setup(t, seed, backups, serviceWorkers='block') {
     if (seed !== undefined) localStorage.setItem(key, typeof seed === 'string' ? seed : JSON.stringify(seed));
     if (backups !== undefined) localStorage.setItem(key+':backups', JSON.stringify(backups));
   },{key,seed,backups});
+  if(serviceWorkers === 'allow') await page.evaluate(()=>caches.open('unrelated-app').then(()=>true));
   await page.goto(origin);
   return {context,page,messages};
 }
@@ -183,7 +184,6 @@ test('cancel and delete preserve removed entries in audit and persist after relo
 test('service worker leaves unrelated cache intact and works offline',async t=>{
   const {context,page}=await setup(t,legacy(),undefined,'allow'); await ready(page);
   await page.evaluate(async ()=>{
-    await caches.open('unrelated-app');
     await navigator.serviceWorker.ready;
   });
   await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
