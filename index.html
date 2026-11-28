@@ -814,22 +814,23 @@
 
     function readDatabase(includeAudit = false) {
       return new Promise((resolve, reject) => {
-        const tx = db.transaction(includeAudit ? ['state','sales','audit'] : ['state','sales'], 'readonly');
+        const tx = db.transaction(['state','sales','audit'], 'readonly');
         const state = tx.objectStore('state').get('current');
         const sales = tx.objectStore('sales').getAll();
-        const audit = includeAudit ? tx.objectStore('audit').getAll() : null;
+        const audit = includeAudit ? tx.objectStore('audit').getAll() : tx.objectStore('audit').count();
         tx.onabort = () => reject(tx.error || new Error('Чтение базы прервано'));
         tx.oncomplete = () => {
           try {
             if (!state.result) {
-              if (sales.result.length) throw new Error('Отсутствует состояние базы при наличии продаж');
+              if (sales.result.length || (includeAudit ? audit.result.length : audit.result))
+                throw new Error('Отсутствует состояние базы при наличии продаж или аудита');
               resolve(null); return;
             }
             const { revision: rev, snapshot } = state.result;
             if (!Number.isSafeInteger(rev) || rev < 1) throw new Error('Повреждена ревизия базы');
             const value = { ...snapshot, salesLog: sales.result.sort((a,b) => a.ts-b.ts) };
             validateSnapshot(value);
-            resolve({ revision: rev, snapshot: value, audit: audit?.result });
+            resolve({ revision: rev, snapshot: value, audit: includeAudit ? audit.result : undefined });
           } catch (e) { reject(e); }
         };
       });
@@ -925,7 +926,7 @@
         return null;
       }
       if (invalid || raw === null) {
-        if (!confirm('Часть старых данных повреждена. Восстановить только доступные записи? Старые ключи останутся нетронутыми.'))
+        if (!confirm('Часть старых данных отсутствует или повреждена. Восстановить только доступные записи? Старые ключи останутся нетронутыми.'))
           throw new Error('Миграция отменена');
         storageWarning = 'Часть старых данных не удалось прочитать. Проверьте историю и выгрузите копию.';
       }
