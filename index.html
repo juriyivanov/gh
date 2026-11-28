@@ -472,6 +472,7 @@
         <h2>Состояние хранилища</h2>
         <pre id="storage-diagnostics" style="white-space:pre-wrap;overflow-wrap:anywhere;"></pre>
         <button class="btn btn-ghost" id="persist-storage">Запросить постоянное хранение</button>
+        <button class="btn btn-ghost" id="legacy-export-settings">Скачать старые данные</button>
       </div>
       <p class="app-version">Версия 1.1.0</p>
     </section>
@@ -881,6 +882,25 @@
       });
     }
 
+    // A compact fingerprint detects old tabs still writing the legacy key.
+    function legacyFingerprint() {
+      try {
+        const raw = JSON.stringify([localStorage.getItem(STORAGE_KEY), localStorage.getItem(BACKUP_KEY)]);
+        let hash = 2166136261;
+        for (let i=0; i<raw.length; i++) hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+        return raw.length + ':' + (hash >>> 0);
+      } catch (_) { return null; }
+    }
+
+    function checkLegacyChanges() {
+      if (!data || busy) return;
+      const baseline = data.meta.legacyFingerprint;
+      const current = legacyFingerprint();
+      if (baseline && current && baseline !== current) {
+        statusMessage('Старое localStorage изменилось после миграции. Закройте старые версии, сохраните старые данные через настройки и сверяйте продажи.', true);
+      }
+    }
+
     function readLegacyData() {
       const raw = localStorage.getItem(STORAGE_KEY);
       const backupRaw = localStorage.getItem(BACKUP_KEY);
@@ -910,7 +930,9 @@
         storageWarning = 'Часть старых данных не удалось прочитать. Проверьте историю и выгрузите копию.';
       }
       const newest = newestDataVariant([...variants]);
-      return mergeDataVariants(newest, variants);
+      const merged = mergeDataVariants(newest, variants);
+      if (variants.some(v => v.salesLog.length)) merged.sales = {};
+      return merged;
     }
 
     // Older versions could point at a closed shift after a stale-tab write.
@@ -969,6 +991,7 @@
           }
         }
         data = candidate;
+        data.meta.legacyFingerprint = legacyFingerprint();
         repairCurrentShift(data);
         migrateLegacySales();
         rebuildSalesCounters();
@@ -1026,7 +1049,7 @@
         const record = await readDatabase();
         if (!record) throw new Error('База не найдена');
         if (!busy && before === revision && record.revision !== revision) {
-          adopt(record); renderAll();
+          adopt(record); renderAll(); checkLegacyChanges();
           showToast('Данные обновлены из другого окна');
         }
       } catch (e) {
@@ -1069,7 +1092,7 @@
     }
 
     function migrateLegacySales() {
-      if (data.salesLog.length) return;
+      if (data.salesLog.length || data.meta.deletedSaleIds.length || data.meta.deletedShiftIds.length) return false;
       let migrated = false;
       Object.entries(data.sales || {}).forEach(([productId, counts]) => {
         const found = findProduct(productId);
@@ -1200,7 +1223,7 @@
     }
 
     function rebuildSalesCounters() {
-      const counters = {};
+      const counters = Object.create(null);
       getShiftSales(data.currentShiftId).forEach((entry) => {
         if (!counters[entry.productId]) counters[entry.productId] = { cash: 0, qr: 0 };
         if (entry.method === 'cash') counters[entry.productId].cash += entry.quantity;
@@ -1238,7 +1261,7 @@
       const category = data.categories.find((c) => c.id === currentCategoryId);
       const products = category ? category.products : [];
 
-      const counters = {};
+      const counters = Object.create(null);
       getShiftSales(data.currentShiftId).forEach((entry) => {
         counters[entry.productId] = counters[entry.productId] || { total: 0 };
         counters[entry.productId].total += entry.quantity;
@@ -1685,6 +1708,7 @@
         validateSnapshot(parsed, true);
         const candidate = normalizeDataShape(parsed);
         if (!confirm('В файле: ' + candidate.salesLog.length + ' записей продаж, ' + candidate.shifts.length + ' смен. Заменить текущую базу?')) return;
+        candidate.meta.legacyFingerprint = data.meta.legacyFingerprint;
         data = candidate;
         repairCurrentShift(data);
         migrateLegacySales();
@@ -1788,11 +1812,11 @@
     // Итоги
     function computeReport(shiftId = data.currentShiftId) {
       const productRows = [];
-      const categoryTotals = {};
+      const categoryTotals = Object.create(null);
       let cashTotal = 0;
       let qrTotal = 0;
 
-      const productAggregates = {};
+      const productAggregates = Object.create(null);
       getShiftSales(shiftId).forEach((entry) => {
         const found = findProduct(entry.productId);
         const categoryName = entry.categoryName || found?.category.name || 'Без категории';
@@ -2205,6 +2229,7 @@
         document.getElementById('storage-recovery').hidden = true;
         statusMessage(storageWarning);
         setBusy(false);
+        checkLegacyChanges();
         if (!channel && 'BroadcastChannel' in window) {
           channel = new BroadcastChannel(DB_NAME);
           channel.onmessage = refreshFromDatabase;
@@ -2218,7 +2243,7 @@
     }
     document.getElementById('storage-retry').onclick = () => location.reload();
     document.getElementById('persist-storage').onclick = () => requestPersistence(true);
-    document.getElementById('legacy-export').onclick = () => {
+    function exportLegacyData() {
       try {
         const raw = JSON.stringify({ main: localStorage.getItem(STORAGE_KEY), backups: localStorage.getItem(BACKUP_KEY) }, null, 2);
         const url = URL.createObjectURL(new Blob([raw], {type:'application/json'}));
@@ -2226,7 +2251,12 @@
         a.href = url; a.download = 'church-shop-legacy-recovery.json'; a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (e) { alert('Не удалось прочитать старое хранилище: ' + e.message); }
-    };
+    }
+    document.getElementById('legacy-export').onclick = exportLegacyData;
+    document.getElementById('legacy-export-settings').onclick = exportLegacyData;
+    window.addEventListener('storage', e => {
+      if (e.key === null || e.key === STORAGE_KEY || e.key === BACKUP_KEY) checkLegacyChanges();
+    });
     document.getElementById('recovery-file').onchange = async (e) => {
       try {
         const file = e.target.files[0];
@@ -2234,7 +2264,7 @@
       } catch (err) { alert(err.message); }
       finally { e.target.value = ''; }
     };
-    window.addEventListener('focus', refreshFromDatabase);
+    window.addEventListener('focus', () => { checkLegacyChanges(); refreshFromDatabase(); });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshFromDatabase();
     });
