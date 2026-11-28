@@ -384,6 +384,14 @@
   </style>
 </head>
 <body>
+  <div id="storage-status" role="status" style="padding:10px;background:#fff3cd;color:#493b00;">Загрузка данных…</div>
+  <div id="storage-recovery" hidden style="padding:12px;">
+    <button class="btn btn-ghost" id="storage-retry">Повторить загрузку</button>
+    <button class="btn btn-ghost" id="legacy-export">Скачать старые данные для восстановления</button>
+    <label>Восстановить из полной JSON-копии (только если новая база пуста)
+      <input type="file" id="recovery-file" accept=".json,application/json">
+    </label>
+  </div>
   <header>
     <h1>Учёт продаж</h1>
     <div class="nav-buttons">
@@ -460,7 +468,12 @@
         </div>
       </div>
       <!-- При изменении приложения обновить также CACHE_NAME в sw.js. -->
-      <p class="app-version">Версия 1.0.0</p>
+      <div class="card">
+        <h2>Состояние хранилища</h2>
+        <pre id="storage-diagnostics" style="white-space:pre-wrap;overflow-wrap:anywhere;"></pre>
+        <button class="btn btn-ghost" id="persist-storage">Запросить постоянное хранение</button>
+      </div>
+      <p class="app-version">Версия 1.1.0</p>
     </section>
 
     <!-- Экран отчёта -->
@@ -531,7 +544,10 @@
     // Основные структуры данных
     const STORAGE_KEY = 'churchShopDataV1';
     const BACKUP_KEY = STORAGE_KEY + ':backups';
-    const MAX_BACKUPS = 10;
+    const DB_NAME = 'church-shop-gh';
+    const SCHEMA_VERSION = 1;
+    let db, revision = 0, committed = null, busy = true;
+    let lastExport = null, storageWarning = '', channel = null;
     let data = null;
     let currentCategoryId = null;
     let pendingProductId = null;
@@ -637,31 +653,6 @@
       return Array.isArray(value?.salesLog) ? value.salesLog.length : 0;
     }
 
-    function readBackups() {
-      try {
-        const parsed = JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]');
-        return Array.isArray(parsed) ? parsed.map(normalizeDataShape) : [];
-      } catch (e) {
-        console.error('Ошибка чтения резервных копий', e);
-        return [];
-      }
-    }
-
-    function clearBackups() {
-      localStorage.removeItem(BACKUP_KEY);
-    }
-
-    function writeBackup(snapshot) {
-      try {
-        const backups = readBackups();
-        backups.push(normalizeDataShape(JSON.parse(JSON.stringify(snapshot))));
-        backups.sort((a, b) => (b.meta?.lastWriteTs || 0) - (a.meta?.lastWriteTs || 0));
-        localStorage.setItem(BACKUP_KEY, JSON.stringify(backups.slice(0, MAX_BACKUPS)));
-      } catch (e) {
-        console.error('Ошибка записи резервной копии', e);
-      }
-    }
-
     function newestDataVariant(variants) {
       return variants.sort((a, b) => {
         const tsDiff = (b.meta?.lastWriteTs || 0) - (a.meta?.lastWriteTs || 0);
@@ -720,48 +711,337 @@
       return base;
     }
 
-    function restoreNewestCompleteData(candidate) {
-      const variants = [candidate, ...readBackups()].filter(Boolean).map(normalizeDataShape);
-      const newest = newestDataVariant([...variants]);
-      const merged = mergeDataVariants(newest, variants);
-      if (candidate && salesLogWeight(merged) > salesLogWeight(candidate)) {
-        showToast('Восстановлены продажи из резервной копии');
-      }
-      return merged;
-    }
-
     function nextTimestamp() {
       const now = Date.now();
       const last = Number(data?.meta?.lastWriteTs) || 0;
       return Math.max(now, last + 1);
     }
 
-    // Работа с localStorage
-    function loadData() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        data = raw ? parseStoredData(raw) : defaultData();
-        data = restoreNewestCompleteData(data);
-        if (!raw) saveData();
-      } catch (e) {
-        console.error('Ошибка чтения данных', e);
-        data = restoreNewestCompleteData(defaultData());
+    // IndexedDB is authoritative after migration. Legacy localStorage is read-only.
+    function clone(value) { return JSON.parse(JSON.stringify(value)); }
+
+    function validateSnapshot(value, legacy = false) {
+      if (!value || typeof value !== 'object' || !Array.isArray(value.categories))
+        throw new Error('Нет корректного каталога');
+      const ids = new Set();
+      for (const cat of value.categories) {
+        if (!cat || typeof cat.id !== 'string' || !cat.id || ids.has(cat.id) ||
+            typeof cat.name !== 'string' || !Array.isArray(cat.products))
+          throw new Error('Некорректная категория');
+        ids.add(cat.id);
+        for (const p of cat.products) {
+          if (!p || typeof p.id !== 'string' || !p.id || ids.has(p.id) ||
+              typeof p.name !== 'string' || !Number.isFinite(p.price) || p.price < 0)
+            throw new Error('Некорректный товар');
+          ids.add(p.id);
+        }
       }
-      if (!data.sales) data.sales = {};
-      if (!data.salesLog) data.salesLog = [];
-      if (!data.meta) data.meta = { lastWriteTs: 0, deletedSaleIds: [], deletedShiftIds: [] };
+      if (!Array.isArray(value.salesLog) &&
+          !(legacy && value.sales && typeof value.sales === 'object' && !Array.isArray(value.sales)))
+        throw new Error('Нет журнала продаж (файл каталога не является полной копией)');
+      if (value.salesLog !== undefined && !Array.isArray(value.salesLog))
+        throw new Error('Некорректный журнал продаж');
+      const salesIds = new Set();
+      for (const e of value.salesLog || []) {
+        if (!e || typeof e.id !== 'string' || !e.id || salesIds.has(e.id) ||
+            typeof e.productId !== 'string' || !e.productId ||
+            !Number.isFinite(e.price) || e.price < 0 ||
+            !Number.isInteger(e.quantity) || e.quantity <= 0 ||
+            !Number.isFinite(e.ts) || !['cash','qr'].includes(e.method) ||
+            (!legacy && (typeof e.shiftId !== 'string' || !e.shiftId)))
+          throw new Error('Некорректная или повторяющаяся продажа');
+        salesIds.add(e.id);
+      }
+      if (!legacy || value.shifts !== undefined) {
+        if (!Array.isArray(value.shifts) || !value.shifts.length)
+          throw new Error('Нет корректных смен');
+        const shifts = new Set();
+        for (const shift of value.shifts) {
+          if (!shift || typeof shift.id !== 'string' || !shift.id || shifts.has(shift.id) ||
+              !Number.isFinite(shift.startedAt) ||
+              (shift.endedAt != null && !Number.isFinite(shift.endedAt)))
+            throw new Error('Некорректная смена');
+          shifts.add(shift.id);
+        }
+        if (!shifts.has(value.currentShiftId)) throw new Error('Не найдена текущая смена');
+        if ((value.salesLog || []).some(e => e.shiftId && !shifts.has(e.shiftId)))
+          throw new Error('Продажа ссылается на отсутствующую смену');
+      }
+      if (value.meta != null) {
+        for (const key of ['deletedSaleIds','deletedShiftIds']) {
+          if (value.meta[key] !== undefined &&
+              (!Array.isArray(value.meta[key]) || value.meta[key].some(id => typeof id !== 'string')))
+            throw new Error('Повреждены метки удалений');
+        }
+      }
+      if (value.schemaVersion !== undefined && value.schemaVersion > SCHEMA_VERSION)
+        throw new Error('Копия создана более новой версией приложения');
+      return value;
     }
 
-    function saveData({ mergeExisting = true } = {}) {
-      if (!data.meta) data.meta = { lastWriteTs: 0, deletedSaleIds: [], deletedShiftIds: [] };
-      if (mergeExisting) {
-        const stored = parseStoredData(localStorage.getItem(STORAGE_KEY));
-        data = mergeDataVariants(data, [stored, ...readBackups()]);
-        rebuildSalesCounters();
+    function openDatabase() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('IndexedDB недоступна')); return; }
+        const req = indexedDB.open(DB_NAME, SCHEMA_VERSION);
+        let blocked = false;
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          d.createObjectStore('state');
+          d.createObjectStore('sales', { keyPath: 'id' });
+          d.createObjectStore('audit', { autoIncrement: true });
+        };
+        req.onblocked = () => { blocked = true; reject(new Error('Закройте другие окна приложения')); };
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          if (blocked) { req.result.close(); return; }
+          req.result.onversionchange = () => {
+            req.result.close();
+            setBusy(true);
+            statusMessage('Версия базы изменилась. Перезагрузите приложение.', true);
+            document.getElementById('storage-recovery').hidden = false;
+          };
+          resolve(req.result);
+        };
+      });
+    }
+
+    function readDatabase() {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(['state','sales'], 'readonly');
+        const state = tx.objectStore('state').get('current');
+        const sales = tx.objectStore('sales').getAll();
+        tx.onabort = () => reject(tx.error || new Error('Чтение базы прервано'));
+        tx.oncomplete = () => {
+          try {
+            if (!state.result) {
+              if (sales.result.length) throw new Error('Отсутствует состояние базы при наличии продаж');
+              resolve(null); return;
+            }
+            const { revision: rev, snapshot } = state.result;
+            if (!Number.isSafeInteger(rev) || rev < 1) throw new Error('Повреждена ревизия базы');
+            const value = { ...snapshot, salesLog: sales.result.sort((a,b) => a.ts-b.ts) };
+            validateSnapshot(value);
+            resolve({ revision: rev, snapshot: value });
+          } catch (e) { reject(e); }
+        };
+      });
+    }
+
+    // One transaction commits metadata, changed sales and audit records together.
+    // A stale tab must retry against the latest committed revision, never merge
+    // its stale catalog/current shift over the new state.
+    function commitSnapshot(snapshot, expected, previous, reason) {
+      validateSnapshot(snapshot);
+      return new Promise((resolve, reject) => {
+        let tx;
+        try { tx = db.transaction(['state','sales','audit'], 'readwrite', { durability: 'strict' }); }
+        catch (_) { tx = db.transaction(['state','sales','audit'], 'readwrite'); }
+        const state = tx.objectStore('state');
+        const sales = tx.objectStore('sales');
+        const audit = tx.objectStore('audit');
+        let failure;
+        tx.onabort = () => reject(failure || tx.error || new Error('Запись прервана'));
+        tx.oncomplete = () => resolve(expected + 1);
+        const req = state.get('current');
+        req.onsuccess = () => {
+          try {
+            const actual = req.result?.revision ?? 0;
+            if (actual !== expected) {
+              failure = new Error('Данные изменились в другом окне. Проверьте смену и повторите операцию.');
+              failure.conflict = true;
+              tx.abort(); return;
+            }
+            const old = new Map((previous?.salesLog || []).map(e => [e.id,e]));
+            const next = new Map(snapshot.salesLog.map(e => [e.id,e]));
+            const removed = [];
+            for (const [id, entry] of old) if (!next.has(id)) {
+              removed.push(entry); sales.delete(id);
+            }
+            for (const [id, entry] of next) {
+              if (!old.has(id) || JSON.stringify(old.get(id)) !== JSON.stringify(entry)) sales.put(entry);
+            }
+            const { salesLog, sales: counters, ...rest } = snapshot;
+            state.put({ revision: expected + 1, snapshot: { ...rest, schemaVersion: SCHEMA_VERSION } }, 'current');
+            const event = { ts: Date.now(), reason, revision: expected + 1,
+              sales: next.size, shifts: snapshot.shifts.length, removed };
+            // Explicit full replacement retains a complete pre-import snapshot.
+            if (reason === 'full-import' && previous) event.previous = previous;
+            audit.add(event);
+          } catch (e) { failure = e; tx.abort(); }
+        };
+      });
+    }
+
+    function readLegacyData() {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      const backupRaw = localStorage.getItem(BACKUP_KEY);
+      const variants = [];
+      let invalid = 0;
+      function add(value) {
+        try { validateSnapshot(value, true); variants.push(normalizeDataShape(value)); }
+        catch (_) { invalid++; }
       }
-      data.meta.lastWriteTs = nextTimestamp();
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      writeBackup(data);
+      if (raw !== null) {
+        try { add(JSON.parse(raw)); } catch (_) { invalid++; }
+      }
+      if (backupRaw !== null) {
+        try {
+          const backups = JSON.parse(backupRaw);
+          if (!Array.isArray(backups)) throw new Error('Некорректные копии');
+          backups.forEach(add);
+        } catch (_) { invalid++; }
+      }
+      if (!variants.length) {
+        if (raw !== null || backupRaw !== null) throw new Error('Старое хранилище повреждено; требуется восстановление');
+        return null;
+      }
+      if (invalid) {
+        if (!confirm('Часть старых данных повреждена. Восстановить только доступные записи? Старые ключи останутся нетронутыми.'))
+          throw new Error('Миграция отменена');
+        storageWarning = 'Часть старых данных не удалось прочитать. Проверьте историю и выгрузите копию.';
+      }
+      const newest = newestDataVariant([...variants]);
+      return mergeDataVariants(newest, variants);
+    }
+
+    function statusMessage(message, error = false) {
+      const el = document.getElementById('storage-status');
+      el.textContent = message;
+      el.hidden = !message;
+      el.style.background = error ? '#f8d7da' : '#fff3cd';
+    }
+
+    function setBusy(value) {
+      busy = value;
+      for (const el of document.body.children) {
+        if (['storage-status','storage-recovery','toast'].includes(el.id) || el.tagName === 'SCRIPT') continue;
+        el.inert = value;
+      }
+    }
+
+    function adopt(record) {
+      revision = record.revision;
+      data = clone(record.snapshot);
+      rebuildSalesCounters();
+      committed = clone(data);
+    }
+
+    function renderAll() {
+      if (!data.categories.some(c => c.id === currentCategoryId)) currentCategoryId = null;
+      renderSales(); renderSettings(); renderOperations(); renderReport();
+      updateDiagnostics();
+    }
+
+    async function loadData(recovery) {
+      if (!db) db = await openDatabase();
+      let record = await readDatabase();
+      if (!record) {
+        let candidate;
+        if (recovery) candidate = normalizeDataShape(validateSnapshot(recovery, true));
+        else {
+          candidate = readLegacyData();
+          if (!candidate) {
+            if (!confirm('Сохранённые данные не найдены. Создать новую пустую базу? Если ранее были продажи, отмените и восстановите копию.'))
+              throw new Error('Создание пустой базы отменено');
+            candidate = defaultData();
+          }
+        }
+        data = candidate;
+        migrateLegacySales();
+        rebuildSalesCounters();
+        data.meta.lastWriteTs = nextTimestamp();
+        try { await commitSnapshot(data, 0, null, recovery ? 'recovery-import' : 'initial-migration'); }
+        catch (e) { if (!e.conflict) throw e; }
+        record = await readDatabase();
+        if (!record) throw new Error('Не удалось подтвердить миграцию');
+      } else if (recovery) throw new Error('База уже существует; используйте обычный импорт после загрузки');
+      adopt(record);
+    }
+
+    async function saveData(reason = 'edit') {
+      if (busy) return false;
+      setBusy(true);
+      try {
+        rebuildSalesCounters();
+        data.meta.lastWriteTs = nextTimestamp();
+        const snapshot = clone(data);
+        revision = await commitSnapshot(snapshot, revision, committed, reason);
+        committed = clone(snapshot);
+        try { channel?.postMessage(revision); } catch (_) {}
+        updateDiagnostics();
+        return true;
+      } catch (e) {
+        console.error('Ошибка записи IndexedDB', e);
+        if (committed) data = clone(committed);
+        let fatal = false;
+        if (e.conflict) {
+          try {
+            const latest = await readDatabase();
+            if (!latest) throw new Error('База исчезла');
+            adopt(latest);
+            closePaymentModal();
+          } catch (readError) {
+            fatal = true;
+            statusMessage('Не удалось перечитать базу: ' + readError.message, true);
+            document.getElementById('storage-recovery').hidden = false;
+          }
+        }
+        renderAll();
+        alert('Операция НЕ сохранена: ' + (e.message || e.name) +
+          (e.conflict ? ' Проверьте корзину и текущую смену.' : ' Освободите место или выгрузите резервную копию.'));
+        if (fatal) { db.close(); db = null; }
+        return false;
+      } finally { if (db) setBusy(false); }
+    }
+
+    async function refreshFromDatabase() {
+      if (busy || !db || currentCart.length || pendingProduct ||
+          document.activeElement?.matches('input,textarea')) return;
+      const before = revision;
+      try {
+        const record = await readDatabase();
+        if (!record) throw new Error('База не найдена');
+        if (!busy && before === revision && record.revision !== revision) {
+          adopt(record); renderAll();
+          showToast('Данные обновлены из другого окна');
+        }
+      } catch (e) {
+        if (busy || before !== revision) return;
+        setBusy(true);
+        statusMessage('Ошибка чтения базы: ' + e.message, true);
+        document.getElementById('storage-recovery').hidden = false;
+      }
+    }
+
+    async function updateDiagnostics() {
+      const el = document.getElementById('storage-diagnostics');
+      if (!el || !data) return;
+      const rev = revision;
+      let persisted = 'недоступно', usage = '';
+      try {
+        if (navigator.storage?.persisted) persisted = await navigator.storage.persisted() ? 'да' : 'нет';
+        if (navigator.storage?.estimate) {
+          const e = await navigator.storage.estimate();
+          usage = '\nХранилище origin: ' + (e.usage/1048576).toFixed(2) + ' / ' + (e.quota/1048576).toFixed(2) + ' МиБ';
+        }
+      } catch (_) {}
+      if (rev !== revision) return;
+      el.textContent = 'IndexedDB · схема ' + SCHEMA_VERSION + ' · ревизия ' + revision +
+        '\nПродаж: ' + data.salesLog.length + ' · смен: ' + data.shifts.length +
+        '\nОтменённых продаж: ' + data.meta.deletedSaleIds.length +
+        '\nУдалённых смен: ' + data.meta.deletedShiftIds.length +
+        '\nПоследняя запись: ' + new Date(data.meta.lastWriteTs).toLocaleString('ru-RU') +
+        '\nПостоянное хранение: ' + persisted + usage +
+        '\nПоследний экспорт в этом сеансе: ' + (lastExport || 'нет') +
+        '\nХраните JSON-копию вне браузера.';
+    }
+
+    async function requestPersistence(interactive = false) {
+      try {
+        const granted = await navigator.storage?.persist?.();
+        if (interactive) alert(granted ? 'Постоянное хранение разрешено.' : 'Браузер не разрешил постоянное хранение. Сохраняйте внешние копии.');
+      } catch (e) { if (interactive) alert('Постоянное хранение недоступно: ' + e.message); }
+      updateDiagnostics();
     }
 
     function migrateLegacySales() {
@@ -801,7 +1081,7 @@
           migrated = true;
         }
       });
-      if (migrated) saveData();
+      return migrated;
     }
 
     function showScreen(id) {
@@ -1007,7 +1287,7 @@
       };
     }
 
-    function finalizeSale(method, items, customerCash) {
+    async function finalizeSale(method, items, customerCash) {
       if (!items.length) return false;
       const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
       if (method === 'cash' && customerCash !== null && customerCash < total) {
@@ -1029,7 +1309,7 @@
         });
       });
       rebuildSalesCounters();
-      saveData();
+      if (!await saveData("sale")) return false;
       renderSales();
       renderReport();
       renderOperations();
@@ -1042,11 +1322,11 @@
       return true;
     }
 
-    function registerSale(method) {
+    async function registerSale(method) {
       const item = getPendingItem();
       if (!item) return;
       const customerCash = parseCashValue(document.getElementById('payment-customer-cash').value);
-      const success = finalizeSale(method, [item], customerCash);
+      const success = await finalizeSale(method, [item], customerCash);
       if (success) closePaymentModal();
     }
 
@@ -1102,13 +1382,13 @@
       changeEl.textContent = change !== null ? formatCurrency(change) : '—';
     }
 
-    function payCart(method) {
+    async function payCart(method) {
       if (!currentCart.length) {
         alert('Добавьте товары в покупку');
         return;
       }
       const cashValue = parseCashValue(document.getElementById('cart-customer-cash').value);
-      const success = finalizeSale(method, currentCart, cashValue);
+      const success = await finalizeSale(method, currentCart, cashValue);
       if (success) {
         currentCart = [];
         document.getElementById('cart-customer-cash').value = '';
@@ -1162,11 +1442,11 @@
         const renameBtn = document.createElement('button');
         renameBtn.className = 'btn btn-ghost';
         renameBtn.textContent = 'Переименовать';
-        renameBtn.onclick = () => {
+        renameBtn.onclick = async () => {
           const newName = prompt('Новое название категории', cat.name);
           if (newName && newName.trim()) {
             cat.name = newName.trim();
-            saveData();
+            if (!await saveData("catalog-edit")) return;
             renderSettings();
             renderSales();
           }
@@ -1175,13 +1455,13 @@
         const deleteBtn = document.createElement('button');
         deleteBtn.className = 'btn btn-danger';
         deleteBtn.textContent = 'Удалить';
-        deleteBtn.onclick = () => {
+        deleteBtn.onclick = async () => {
           const ok = confirm('Удалить категорию и все товары?');
           if (!ok) return;
           data.categories = data.categories.filter((c) => c.id !== cat.id);
           cat.products.forEach((p) => delete data.sales[p.id]);
           if (currentCategoryId === cat.id) currentCategoryId = data.categories[0]?.id || null;
-          saveData();
+          if (!await saveData("catalog-edit")) return;
           renderSettings();
           renderSales();
         };
@@ -1202,7 +1482,7 @@
           const editBtn = document.createElement('button');
           editBtn.className = 'btn btn-ghost';
           editBtn.textContent = 'Изменить';
-          editBtn.onclick = () => {
+          editBtn.onclick = async () => {
             const newName = prompt('Название товара', prod.name);
             if (!newName) return;
             const newPrice = prompt('Цена, руб', prod.price);
@@ -1211,7 +1491,7 @@
             prod.name = newName.trim();
             prod.price = parseInt(newPrice, 10);
             prod.variablePrice = variable;
-            saveData();
+            if (!await saveData("catalog-edit")) return;
             renderSettings();
             renderSales();
           };
@@ -1219,12 +1499,12 @@
           const delBtn = document.createElement('button');
           delBtn.className = 'btn btn-danger';
           delBtn.textContent = 'Удалить';
-          delBtn.onclick = () => {
+          delBtn.onclick = async () => {
             const ok = confirm('Удалить товар?');
             if (!ok) return;
             cat.products = cat.products.filter((p) => p.id !== prod.id);
             delete data.sales[prod.id];
-            saveData();
+            if (!await saveData("catalog-edit")) return;
             renderSettings();
             renderSales();
           };
@@ -1246,7 +1526,7 @@
           <button class="btn btn-primary" data-cat="${cat.id}">Добавить</button>
         `;
         const addBtn = form.querySelector('button');
-        addBtn.onclick = () => {
+        addBtn.onclick = async () => {
           const nameInput = form.querySelector('.prod-name');
           const priceInput = form.querySelector('.prod-price');
           const variableInput = form.querySelector('.prod-variable');
@@ -1257,7 +1537,7 @@
           if (!variablePrice && (isNaN(price) || price <= 0)) return alert('Введите цену в рублях');
           const newProd = { id: generateId('p'), name, price: Number.isFinite(price) ? price : 0, variablePrice };
           cat.products.push(newProd);
-          saveData();
+          if (!await saveData("catalog-edit")) return;
           nameInput.value = '';
           priceInput.value = '';
           variableInput.checked = false;
@@ -1310,27 +1590,6 @@
       }, 0);
     }
 
-    function verifyImportedData(expected) {
-      const stored = parseStoredData(localStorage.getItem(STORAGE_KEY));
-      if (!stored) throw new Error('данные не сохранились в памяти приложения');
-      const expectedCounts = {
-        categories: expected.categories.length,
-        products: countProducts(expected.categories),
-        sales: expected.salesLog.length,
-        shifts: expected.shifts.length,
-      };
-      const storedCounts = {
-        categories: stored.categories.length,
-        products: countProducts(stored.categories),
-        sales: stored.salesLog.length,
-        shifts: stored.shifts.length,
-      };
-      if (Object.keys(expectedCounts).some((key) => expectedCounts[key] !== storedCounts[key])) {
-        throw new Error('сохранённые данные не совпадают с импортируемым файлом');
-      }
-      return storedCounts;
-    }
-
     async function importCatalogFile(file) {
       try {
         const parsed = await readJsonFile(file);
@@ -1347,19 +1606,13 @@
               }))
             : [],
         }));
-        const initialShift = createShift();
+        if (busy) throw new Error('Дождитесь окончания записи');
+        validateSnapshot({ ...data, categories: sanitizedCategories });
         data.categories = sanitizedCategories;
-        data.sales = {};
-        data.salesLog = [];
-        data.shifts = [initialShift];
-        data.currentShiftId = initialShift.id;
-        data.meta = { lastWriteTs: 0, deletedSaleIds: [], deletedShiftIds: [] };
+        if (!await saveData('catalog-import')) return;
         currentCategoryId = data.categories[0]?.id || null;
-        selectedReportShiftId = data.currentShiftId;
         currentCart = [];
-        clearBackups();
-        saveData({ mergeExisting: false });
-        const counts = verifyImportedData(data);
+        const counts = { categories: data.categories.length, products: countProducts(data.categories) };
         renderSettings();
         renderSales();
         renderOperations();
@@ -1371,7 +1624,7 @@
     }
 
     function exportAllData() {
-      const raw = localStorage.getItem(STORAGE_KEY) || JSON.stringify(normalizeDataShape(data));
+      const raw = JSON.stringify({ ...committed, schemaVersion: SCHEMA_VERSION }, null, 2);
       const blob = new Blob([raw], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1382,24 +1635,27 @@
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showToast('Все данные сохранены');
+      lastExport = new Date().toLocaleString('ru-RU');
+      updateDiagnostics();
+      showToast('Файл резервной копии сформирован');
     }
 
     async function importAllDataFile(file) {
       if (!confirm('Импорт всех данных заменит текущий каталог, продажи и журнал операций. Продолжить?')) return;
       try {
         const parsed = await readJsonFile(file);
-        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.categories)) {
-          throw new Error('Неверный формат файла');
-        }
-        data = normalizeDataShape(parsed);
+        if (busy) throw new Error('Дождитесь окончания записи');
+        validateSnapshot(parsed, true);
+        const candidate = normalizeDataShape(parsed);
+        if (!confirm('В файле: ' + candidate.salesLog.length + ' записей продаж, ' + candidate.shifts.length + ' смен. Заменить текущую базу?')) return;
+        data = candidate;
+        migrateLegacySales();
+        rebuildSalesCounters();
+        if (!await saveData('full-import')) return;
         currentCategoryId = data.categories[0]?.id || null;
         selectedReportShiftId = data.currentShiftId;
         currentCart = [];
-        clearBackups();
-        rebuildSalesCounters();
-        saveData({ mergeExisting: false });
-        const counts = verifyImportedData(data);
+        const counts = { products: countProducts(data.categories), sales: data.salesLog.length, shifts: data.shifts.length };
         renderSettings();
         renderSales();
         renderOperations();
@@ -1705,7 +1961,7 @@
       container.appendChild(totalsCard);
     }
 
-    function startNewShift() {
+    async function startNewShift() {
       const currentShift = findShift(data.currentShiftId);
       const ok = confirm('Завершить текущую смену и начать новую? Продажи останутся в истории.');
       if (!ok) return;
@@ -1715,16 +1971,16 @@
       data.shifts.push(newShift);
       data.currentShiftId = newShift.id;
       selectedReportShiftId = newShift.id;
-      currentCart = [];
       rebuildSalesCounters();
-      saveData();
+      if (!await saveData("new-shift")) return;
+      currentCart = [];
       renderReport();
       renderSales();
       renderOperations();
       showToast('Новая смена начата');
     }
 
-    function deleteSelectedShift() {
+    async function deleteSelectedShift() {
       const shift = findShift(selectedReportShiftId);
       if (!shift || shift.id === data.currentShiftId) return;
       const ok = confirm(`Удалить смену ${formatShiftPeriod(shift)} и все её продажи? Отменить это действие нельзя.`);
@@ -1738,7 +1994,7 @@
       data.shifts = data.shifts.filter((item) => item.id !== shift.id);
       data.salesLog = data.salesLog.filter((entry) => entry.shiftId !== shift.id);
       selectedReportShiftId = data.currentShiftId;
-      saveData();
+      if (!await saveData("delete-shift")) return;
       renderReport();
       showToast('Смена удалена');
     }
@@ -1828,12 +2084,12 @@
     document.getElementById('cart-customer-cash').addEventListener('input', renderCart);
 
     // Настройки
-    document.getElementById('add-category-btn').onclick = () => {
+    document.getElementById('add-category-btn').onclick = async () => {
       const name = document.getElementById('new-category-name').value.trim();
       if (!name) return alert('Введите название категории');
       data.categories.push({ id: generateId('cat'), name, products: [] });
       document.getElementById('new-category-name').value = '';
-      saveData();
+      if (!await saveData("catalog-edit")) return;
       renderSettings();
       renderSales();
     };
@@ -1880,7 +2136,8 @@
       });
     }
 
-    function undoOperation(id) {
+    async function undoOperation(id) {
+      if (!confirm('Отменить эту продажу?')) return;
       const idx = data.salesLog.findIndex((e) => e.id === id);
       if (idx === -1) return;
       if (!data.meta) data.meta = { lastWriteTs: 0, deletedSaleIds: [], deletedShiftIds: [] };
@@ -1888,20 +2145,60 @@
       data.meta.deletedSaleIds.push(id);
       data.salesLog.splice(idx, 1);
       rebuildSalesCounters();
-      saveData();
+      if (!await saveData("cancel-sale")) return;
       renderOperations();
       renderSales();
       renderReport();
       showToast('Операция отменена');
     }
 
-    // Инициализация
-    loadData();
-    migrateLegacySales();
-    rebuildSalesCounters();
-    renderSales();
-    renderSettings();
-    renderOperations();
+    // Инициализация: блокируем операции до успешного чтения или восстановления.
+    async function initialize(recovery) {
+      setBusy(true);
+      try {
+        await loadData(recovery);
+        renderAll();
+        document.getElementById('storage-recovery').hidden = true;
+        statusMessage(storageWarning);
+        setBusy(false);
+        if (!channel && 'BroadcastChannel' in window) {
+          channel = new BroadcastChannel(DB_NAME);
+          channel.onmessage = refreshFromDatabase;
+        }
+        requestPersistence();
+      } catch (e) {
+        console.error(e);
+        statusMessage('Работа заблокирована: ' + (e.message || e.name), true);
+        document.getElementById('storage-recovery').hidden = false;
+      }
+    }
+    document.getElementById('storage-retry').onclick = () => location.reload();
+    document.getElementById('persist-storage').onclick = () => requestPersistence(true);
+    document.getElementById('legacy-export').onclick = () => {
+      try {
+        const raw = JSON.stringify({ main: localStorage.getItem(STORAGE_KEY), backups: localStorage.getItem(BACKUP_KEY) }, null, 2);
+        const url = URL.createObjectURL(new Blob([raw], {type:'application/json'}));
+        const a = document.createElement('a');
+        a.href = url; a.download = 'church-shop-legacy-recovery.json'; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch (e) { alert('Не удалось прочитать старое хранилище: ' + e.message); }
+    };
+    document.getElementById('recovery-file').onchange = async (e) => {
+      try {
+        const file = e.target.files[0];
+        if (file && confirm('Восстановить пустую базу из полной копии?')) await initialize(await readJsonFile(file));
+      } catch (err) { alert(err.message); }
+      finally { e.target.value = ''; }
+    };
+    window.addEventListener('focus', refreshFromDatabase);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refreshFromDatabase();
+    });
+    // Fallback for browsers without inert support.
+    document.addEventListener('click', e => {
+      if (busy && !e.target.closest('#storage-recovery')) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    initialize();
 
     if ('serviceWorker' in navigator) {
       if (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') {
