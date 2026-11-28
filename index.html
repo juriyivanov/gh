@@ -734,6 +734,12 @@
       if (!Array.isArray(value.salesLog) &&
           !(legacy && value.sales && typeof value.sales === 'object' && !Array.isArray(value.sales)))
         throw new Error('Нет журнала продаж (файл каталога не является полной копией)');
+      if (legacy && !(value.salesLog || []).length && value.sales != null) {
+        if (typeof value.sales !== 'object' || Array.isArray(value.sales) ||
+            Object.values(value.sales).some(c => !c || ['cash','qr'].some(k =>
+              c[k] != null && (!Number.isInteger(c[k]) || c[k] < 0))))
+          throw new Error('Некорректные старые счётчики продаж');
+      }
       if (value.salesLog !== undefined && !Array.isArray(value.salesLog))
         throw new Error('Некорректный журнал продаж');
       const salesIds = new Set();
@@ -1678,7 +1684,6 @@
         if (busy) throw new Error('Дождитесь окончания записи');
         validateSnapshot(parsed, true);
         const candidate = normalizeDataShape(parsed);
-        repairCurrentShift(candidate);
         if (!confirm('В файле: ' + candidate.salesLog.length + ' записей продаж, ' + candidate.shifts.length + ' смен. Заменить текущую базу?')) return;
         data = candidate;
         repairCurrentShift(data);
@@ -2032,6 +2037,12 @@
       showToast('Смена удалена');
     }
 
+    function csvField(value) {
+      // Avoid corrupting CSV when product/category names contain commas or quotes.
+      const text = String(value ?? '');
+      return '"' + text.replace(/"/g, '""') + '"';
+    }
+
     function downloadReport() {
       const shift = findShift(selectedReportShiftId) || findShift(data.currentShiftId);
       if (!shift) return;
@@ -2046,7 +2057,7 @@
       lines.push('Категория,Товар,Цена,Нал (шт),QR (шт),Всего (шт),Нал (сумма),QR (сумма),Итого');
       productRows.forEach((r) => {
         lines.push(
-          `${escapeHtml(r.category)},${escapeHtml(r.name)},${formatReportNumber(r.price)},${formatReportNumber(
+          `${csvField(r.category)},${csvField(r.name)},${formatReportNumber(r.price)},${formatReportNumber(
             r.cashCount
           )},${formatReportNumber(r.qrCount)},${formatReportNumber(r.totalCount)},${formatReportNumber(
             r.cashSum
@@ -2057,19 +2068,19 @@
       lines.push('Проданные товары — наличные');
       lines.push('Товар,Продано,Сумма');
       cashSoldProductRows.forEach((r) => {
-        lines.push(`${escapeHtml(r.name)},${formatReportNumber(r.cashCount)},${formatReportNumber(r.cashSum)}`);
+        lines.push(`${csvField(r.name)},${formatReportNumber(r.cashCount)},${formatReportNumber(r.cashSum)}`);
       });
       lines.push('---');
       lines.push('Проданные товары — QR');
       lines.push('Товар,Продано,Сумма');
       qrSoldProductRows.forEach((r) => {
-        lines.push(`${escapeHtml(r.name)},${formatReportNumber(r.qrCount)},${formatReportNumber(r.qrSum)}`);
+        lines.push(`${csvField(r.name)},${formatReportNumber(r.qrCount)},${formatReportNumber(r.qrSum)}`);
       });
       lines.push('---');
       lines.push('Итоги по категориям');
       lines.push('Категория,Количество,Сумма');
       Object.entries(categoryTotals).forEach(([name, totals]) => {
-        lines.push(`${escapeHtml(name)},${formatReportNumber(totals.count)},${formatReportNumber(totals.sum)}`);
+        lines.push(`${csvField(name)},${formatReportNumber(totals.count)},${formatReportNumber(totals.sum)}`);
       });
       lines.push('---');
       lines.push(`Наличные,${formatReportNumber(cashTotal)}`);
