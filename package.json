@@ -1,0 +1,10 @@
+{
+  "name": "church-shop-gh",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.cjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.51.1"
+  }
+}
