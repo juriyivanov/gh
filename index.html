@@ -644,11 +644,6 @@
       };
     }
 
-    function parseStoredData(raw) {
-      if (!raw) return null;
-      return normalizeDataShape(JSON.parse(raw));
-    }
-
     function salesLogWeight(value) {
       return Array.isArray(value?.salesLog) ? value.salesLog.length : 0;
     }
@@ -774,8 +769,13 @@
             throw new Error('Повреждены метки удалений');
         }
       }
-      if (value.schemaVersion !== undefined && value.schemaVersion > SCHEMA_VERSION)
-        throw new Error('Копия создана более новой версией приложения');
+      if (value.schemaVersion !== undefined && value.schemaVersion !== SCHEMA_VERSION)
+        throw new Error('Неподдерживаемая версия схемы');
+      if (!legacy && value.shifts.find(s => s.id === value.currentShiftId)?.endedAt != null)
+        throw new Error('Текущая смена закрыта');
+      if (value.audit !== undefined && (!Array.isArray(value.audit) ||
+          value.audit.some(e => !e || typeof e !== 'object' || typeof e.reason !== 'string')))
+        throw new Error('Некорректный журнал изменений');
       return value;
     }
 
@@ -805,11 +805,12 @@
       });
     }
 
-    function readDatabase() {
+    function readDatabase(includeAudit = false) {
       return new Promise((resolve, reject) => {
-        const tx = db.transaction(['state','sales'], 'readonly');
+        const tx = db.transaction(includeAudit ? ['state','sales','audit'] : ['state','sales'], 'readonly');
         const state = tx.objectStore('state').get('current');
         const sales = tx.objectStore('sales').getAll();
+        const audit = includeAudit ? tx.objectStore('audit').getAll() : null;
         tx.onabort = () => reject(tx.error || new Error('Чтение базы прервано'));
         tx.oncomplete = () => {
           try {
@@ -821,7 +822,7 @@
             if (!Number.isSafeInteger(rev) || rev < 1) throw new Error('Повреждена ревизия базы');
             const value = { ...snapshot, salesLog: sales.result.sort((a,b) => a.ts-b.ts) };
             validateSnapshot(value);
-            resolve({ revision: rev, snapshot: value });
+            resolve({ revision: rev, snapshot: value, audit: audit?.result });
           } catch (e) { reject(e); }
         };
       });
@@ -830,7 +831,7 @@
     // One transaction commits metadata, changed sales and audit records together.
     // A stale tab must retry against the latest committed revision, never merge
     // its stale catalog/current shift over the new state.
-    function commitSnapshot(snapshot, expected, previous, reason) {
+    function commitSnapshot(snapshot, expected, previous, reason, importedAudit = []) {
       validateSnapshot(snapshot);
       return new Promise((resolve, reject) => {
         let tx;
@@ -866,6 +867,8 @@
               sales: next.size, shifts: snapshot.shifts.length, removed };
             // Explicit full replacement retains a complete pre-import snapshot.
             if (reason === 'full-import' && previous) event.previous = previous;
+            // Preserve the imported audit without replaying it against live sales.
+            for (const entry of importedAudit) audit.add(entry);
             audit.add(event);
           } catch (e) { failure = e; tx.abort(); }
         };
@@ -895,13 +898,26 @@
         if (raw !== null || backupRaw !== null) throw new Error('Старое хранилище повреждено; требуется восстановление');
         return null;
       }
-      if (invalid) {
+      if (invalid || raw === null) {
         if (!confirm('Часть старых данных повреждена. Восстановить только доступные записи? Старые ключи останутся нетронутыми.'))
           throw new Error('Миграция отменена');
         storageWarning = 'Часть старых данных не удалось прочитать. Проверьте историю и выгрузите копию.';
       }
       const newest = newestDataVariant([...variants]);
       return mergeDataVariants(newest, variants);
+    }
+
+    // Older versions could point at a closed shift after a stale-tab write.
+    function repairCurrentShift(value) {
+      const current = value.shifts.find(s => s.id === value.currentShiftId);
+      if (current && current.endedAt == null) return;
+      const open = value.shifts.filter(s => s.endedAt == null).sort((a,b) => b.startedAt-a.startedAt)[0];
+      if (open) value.currentShiftId = open.id;
+      else {
+        const shift = createShift();
+        value.shifts.push(shift);
+        value.currentShiftId = shift.id;
+      }
     }
 
     function statusMessage(message, error = false) {
@@ -947,10 +963,11 @@
           }
         }
         data = candidate;
+        repairCurrentShift(data);
         migrateLegacySales();
         rebuildSalesCounters();
         data.meta.lastWriteTs = nextTimestamp();
-        try { await commitSnapshot(data, 0, null, recovery ? 'recovery-import' : 'initial-migration'); }
+        try { await commitSnapshot(data, 0, null, recovery ? 'recovery-import' : 'initial-migration', recovery?.audit || []); }
         catch (e) { if (!e.conflict) throw e; }
         record = await readDatabase();
         if (!record) throw new Error('Не удалось подтвердить миграцию');
@@ -958,14 +975,14 @@
       adopt(record);
     }
 
-    async function saveData(reason = 'edit') {
+    async function saveData(reason = 'edit', importedAudit = []) {
       if (busy) return false;
       setBusy(true);
       try {
         rebuildSalesCounters();
         data.meta.lastWriteTs = nextTimestamp();
         const snapshot = clone(data);
-        revision = await commitSnapshot(snapshot, revision, committed, reason);
+        revision = await commitSnapshot(snapshot, revision, committed, reason, importedAudit);
         committed = clone(snapshot);
         try { channel?.postMessage(revision); } catch (_) {}
         updateDiagnostics();
@@ -980,6 +997,7 @@
             if (!latest) throw new Error('База исчезла');
             adopt(latest);
             closePaymentModal();
+            // A cart prepared in another revision must be reviewed before retrying.
           } catch (readError) {
             fatal = true;
             statusMessage('Не удалось перечитать базу: ' + readError.message, true);
@@ -1101,6 +1119,12 @@
       setTimeout(() => toast.classList.remove('show'), 1800);
     }
 
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, c => ({
+        '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+      }[c]));
+    }
+
     function formatCurrency(num) {
       return new Intl.NumberFormat('ru-RU').format(num) + ' ₽';
     }
@@ -1218,7 +1242,7 @@
         const btn = document.createElement('button');
         btn.className = 'product-button';
         const priceLabel = prod.variablePrice ? 'Свободная цена' : formatCurrency(prod.price);
-        btn.innerHTML = `<strong>${prod.name}</strong><span class="muted">${category.name}</span><span>${priceLabel}</span>`;
+        btn.innerHTML = `<strong>${escapeHtml(prod.name)}</strong><span class="muted">${escapeHtml(category.name)}</span><span>${priceLabel}</span>`;
         btn.onclick = () => openPaymentModal(prod.id);
 
         const totalCount = counters[prod.id]?.total || 0;
@@ -1361,7 +1385,7 @@
         const row = document.createElement('div');
         row.className = 'category-row';
         const info = document.createElement('div');
-        info.innerHTML = `<strong>${item.productName}</strong><div class="muted">${item.categoryName} · ${item.quantity} шт · ${formatCurrency(
+        info.innerHTML = `<strong>${escapeHtml(item.productName)}</strong><div class="muted">${escapeHtml(item.categoryName)} · ${item.quantity} шт · ${formatCurrency(
           item.price
         )} за шт</div>`;
         const removeBtn = document.createElement('button');
@@ -1476,7 +1500,7 @@
           row.className = 'category-row';
           const info = document.createElement('div');
           const priceInfo = prod.variablePrice ? 'Свободная цена' : formatCurrency(prod.price);
-          info.innerHTML = `<strong>${prod.name}</strong><div class="muted">${priceInfo}</div>`;
+          info.innerHTML = `<strong>${escapeHtml(prod.name)}</strong><div class="muted">${priceInfo}</div>`;
 
           const btns = document.createElement('div');
           const editBtn = document.createElement('button');
@@ -1517,13 +1541,13 @@
         const form = document.createElement('div');
         form.className = 'form-inline';
         form.innerHTML = `
-          <input type="text" placeholder="Новый товар" data-cat="${cat.id}" class="prod-name" />
-          <input type="number" placeholder="Цена" data-cat="${cat.id}" class="prod-price" />
+          <input type="text" placeholder="Новый товар" data-cat="${escapeHtml(cat.id)}" class="prod-name" />
+          <input type="number" placeholder="Цена" data-cat="${escapeHtml(cat.id)}" class="prod-price" />
           <label style="display:flex; align-items:center; gap:6px;">
-            <input type="checkbox" data-cat="${cat.id}" class="prod-variable" />
+            <input type="checkbox" data-cat="${escapeHtml(cat.id)}" class="prod-variable" />
             Свободная цена
           </label>
-          <button class="btn btn-primary" data-cat="${cat.id}">Добавить</button>
+          <button class="btn btn-primary" data-cat="${escapeHtml(cat.id)}">Добавить</button>
         `;
         const addBtn = form.querySelector('button');
         addBtn.onclick = async () => {
@@ -1623,8 +1647,13 @@
       }
     }
 
-    function exportAllData() {
-      const raw = JSON.stringify({ ...committed, schemaVersion: SCHEMA_VERSION }, null, 2);
+    async function exportAllData() {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const record = await readDatabase(true);
+        if (!record) throw new Error('База не найдена');
+        const raw = JSON.stringify({ ...record.snapshot, schemaVersion: SCHEMA_VERSION, audit: record.audit }, null, 2);
       const blob = new Blob([raw], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1634,10 +1663,12 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       lastExport = new Date().toLocaleString('ru-RU');
       updateDiagnostics();
       showToast('Файл резервной копии сформирован');
+      } catch (e) { alert('Не удалось выгрузить копию: ' + e.message); }
+      finally { setBusy(false); }
     }
 
     async function importAllDataFile(file) {
@@ -1647,11 +1678,13 @@
         if (busy) throw new Error('Дождитесь окончания записи');
         validateSnapshot(parsed, true);
         const candidate = normalizeDataShape(parsed);
+        repairCurrentShift(candidate);
         if (!confirm('В файле: ' + candidate.salesLog.length + ' записей продаж, ' + candidate.shifts.length + ' смен. Заменить текущую базу?')) return;
         data = candidate;
+        repairCurrentShift(data);
         migrateLegacySales();
         rebuildSalesCounters();
-        if (!await saveData('full-import')) return;
+        if (!await saveData('full-import', parsed.audit || [])) return;
         currentCategoryId = data.categories[0]?.id || null;
         selectedReportShiftId = data.currentShiftId;
         currentCart = [];
@@ -1837,7 +1870,7 @@
                 .map(
                   (r) => `
                   <tr>
-                    <td>${r.name}</td>
+                    <td>${escapeHtml(r.name)}</td>
                     <td>${formatReportNumber(r[countKey])}</td>
                     <td>${formatReportCurrency(r[sumKey])}</td>
                   </tr>`
@@ -1857,7 +1890,7 @@
         selectedReportShiftId = data.currentShiftId;
       }
       shiftSelect.innerHTML = sortedShifts
-        .map((shift) => `<option value="${shift.id}">${formatShiftLabel(shift)}</option>`)
+        .map((shift) => `<option value="${escapeHtml(shift.id)}">${formatShiftLabel(shift)}</option>`)
         .join('');
       shiftSelect.value = selectedReportShiftId;
 
@@ -1898,8 +1931,8 @@
             .map(
               (r) => `
               <tr>
-                <td>${r.category}</td>
-                <td>${r.name}</td>
+                <td>${escapeHtml(r.category)}</td>
+                <td>${escapeHtml(r.name)}</td>
                 <td>${formatReportCurrency(r.price)}</td>
                 <td>${formatReportNumber(r.cashCount)}</td>
                 <td>${formatReportNumber(r.qrCount)}</td>
@@ -1941,7 +1974,7 @@
       for (const [name, totals] of Object.entries(categoryTotals)) {
         const row = document.createElement('div');
         row.className = 'category-row';
-        row.innerHTML = `<span>${name} · ${formatReportNumber(totals.count)} шт</span><strong>${formatReportCurrency(
+        row.innerHTML = `<span>${escapeHtml(name)} · ${formatReportNumber(totals.count)} шт</span><strong>${formatReportCurrency(
           totals.sum
         )}</strong>`;
         catList.appendChild(row);
@@ -2013,7 +2046,7 @@
       lines.push('Категория,Товар,Цена,Нал (шт),QR (шт),Всего (шт),Нал (сумма),QR (сумма),Итого');
       productRows.forEach((r) => {
         lines.push(
-          `${r.category},${r.name},${formatReportNumber(r.price)},${formatReportNumber(
+          `${escapeHtml(r.category)},${escapeHtml(r.name)},${formatReportNumber(r.price)},${formatReportNumber(
             r.cashCount
           )},${formatReportNumber(r.qrCount)},${formatReportNumber(r.totalCount)},${formatReportNumber(
             r.cashSum
@@ -2024,19 +2057,19 @@
       lines.push('Проданные товары — наличные');
       lines.push('Товар,Продано,Сумма');
       cashSoldProductRows.forEach((r) => {
-        lines.push(`${r.name},${formatReportNumber(r.cashCount)},${formatReportNumber(r.cashSum)}`);
+        lines.push(`${escapeHtml(r.name)},${formatReportNumber(r.cashCount)},${formatReportNumber(r.cashSum)}`);
       });
       lines.push('---');
       lines.push('Проданные товары — QR');
       lines.push('Товар,Продано,Сумма');
       qrSoldProductRows.forEach((r) => {
-        lines.push(`${r.name},${formatReportNumber(r.qrCount)},${formatReportNumber(r.qrSum)}`);
+        lines.push(`${escapeHtml(r.name)},${formatReportNumber(r.qrCount)},${formatReportNumber(r.qrSum)}`);
       });
       lines.push('---');
       lines.push('Итоги по категориям');
       lines.push('Категория,Количество,Сумма');
       Object.entries(categoryTotals).forEach(([name, totals]) => {
-        lines.push(`${name},${formatReportNumber(totals.count)},${formatReportNumber(totals.sum)}`);
+        lines.push(`${escapeHtml(name)},${formatReportNumber(totals.count)},${formatReportNumber(totals.sum)}`);
       });
       lines.push('---');
       lines.push(`Наличные,${formatReportNumber(cashTotal)}`);
@@ -2124,7 +2157,7 @@
         const method = entry.method === 'cash' ? 'Наличные' : 'QR';
         const date = new Date(entry.ts).toLocaleString('ru-RU');
         const total = formatCurrency(entry.price * entry.quantity);
-        info.innerHTML = `<strong>${entry.productName}</strong><div class="muted">${entry.categoryName || '—'} · ${
+        info.innerHTML = `<strong>${escapeHtml(entry.productName)}</strong><div class="muted">${escapeHtml(entry.categoryName || '—')} · ${
           method
         } · ${entry.quantity} шт · ${formatCurrency(entry.price)} за шт · ${total}</div><div class="muted">${date}</div>`;
         const undoBtn = document.createElement('button');
