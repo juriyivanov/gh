@@ -1,5 +1,5 @@
 // Номер должен совпадать с версией, показанной внизу экрана «Настройки».
-const CACHE_NAME = 'church-shop-pwa-v1.0.0';
+const CACHE_NAME = 'church-shop-pwa-v1.1.0';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -42,7 +42,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((cacheNames) => Promise.all(
         cacheNames
-          .filter((cacheName) => cacheName !== CACHE_NAME)
+          .filter((cacheName) => cacheName.startsWith('church-shop-pwa-') && cacheName !== CACHE_NAME)
           .map((cacheName) => caches.delete(cacheName))
       ))
       .then(() => self.clients.claim())
@@ -51,17 +51,33 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (self.location.protocol === 'file:' || event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  const scope = new URL(self.registration.scope);
+  if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname)) return;
 
   if (event.request.mode === 'navigate') {
-    event.respondWith(
-      fetch(event.request).catch(() => caches.match('./index.html'))
-    );
+    // Update the offline document only with a successful response for this app.
+    if (![scope.pathname, scope.pathname + 'index.html'].includes(url.pathname)) return;
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      try {
+        const response = await fetch(event.request, { cache: 'no-cache' });
+        if (response.ok && response.headers.get('content-type')?.includes('text/html')) {
+          try { await cache.put('./index.html', response.clone()); }
+          catch (error) { console.warn('Offline cache update failed', error); }
+        }
+        if (response.ok) return response;
+        return (await cache.match('./index.html')) || response;
+      } catch (error) {
+        const cached = await cache.match('./index.html');
+        if (cached) return cached;
+        throw error;
+      }
+    })());
     return;
   }
 
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request);
-    })
-  );
+  event.respondWith(caches.open(CACHE_NAME).then(async cache =>
+    (await cache.match(event.request)) || fetch(event.request)
+  ));
 });
